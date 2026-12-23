@@ -1,0 +1,267 @@
+<!doctype html>
+<html lang="de">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Live-Tracker</title>
+<link rel="stylesheet" href="leaflet/leaflet.css">
+<style>
+  html, body { height: 100%; margin: 0; }
+  #map { position: absolute; inset: 0; background: #dfe6ee; }
+  #panel {
+    position: absolute; z-index: 1000; top: 10px; left: 10px;
+    width: 340px; max-width: calc(100% - 40px);
+    background: rgba(255,255,255,0.95); border-radius: 10px;
+    box-shadow: 0 2px 10px rgba(0,0,0,0.25);
+    padding: 10px 12px; font: 13px/1.4 system-ui, sans-serif;
+    color: #222;
+  }
+  #panel h1 { font-size: 15px; margin: 0 0 6px 0; }
+  .row { display: flex; gap: 6px; margin: 6px 0; }
+  input[type=text] { flex: 1 1 auto; min-width: 0; padding: 5px 7px;
+    border: 1px solid #bbb; border-radius: 6px; font-size: 13px; }
+  button { padding: 5px 10px; border: 1px solid #888; border-radius: 6px;
+    background: #f3f3f3; cursor: pointer; font-size: 13px; }
+  button:hover { background: #e6e6e6; }
+  #dot { display: inline-block; width: 9px; height: 9px; border-radius: 50%;
+    background: #999; margin-right: 5px; vertical-align: baseline; }
+  #dot.ok { background: #2e9e44; }
+  #dot.wait { background: #e0a000; }
+  #dot.err { background: #cc3333; }
+  #info { font-family: ui-monospace, monospace; font-size: 12px;
+    margin-top: 4px; white-space: pre-wrap; }
+  #age { color: #555; margin-top: 2px; }
+  #sharemsg { color: #555; font-size: 12px; margin-top: 2px; }
+  .small { color: #666; font-size: 11px; }
+  label.chk { font-size: 12px; }
+</style>
+</head>
+<body>
+<div id="map"></div>
+<div id="panel">
+  <h1><span id="dot"></span>Live-Tracker</h1>
+  <div class="row">
+    <input id="topic" type="text" placeholder="ntfy-Topic (z. B. volla-abc123…)" autocomplete="off" spellcheck="false">
+    <button id="connect">Verbinden</button>
+  </div>
+  <div id="conn" class="small">nicht verbunden</div>
+  <div id="info">warte auf Positionen …</div>
+  <div id="age"></div>
+  <div class="row" style="margin-top:8px">
+    <button id="share">Standort dieses Geräts senden</button>
+    <label class="chk"><input type="checkbox" id="follow" checked> folgen</label>
+  </div>
+  <div id="sharemsg"></div>
+  <div class="small">Quelle: <span id="src">–</span> · Empfangen über ntfy.sh (SSE)</div>
+</div>
+<script src="leaflet/leaflet.js"></script>
+<script>
+(function () {
+  'use strict';
+
+  var NTFY = 'https://ntfy.sh';
+  var params = new URLSearchParams(window.location.search);
+
+  var map = L.map('map', { zoomControl: true }).setView([46.8182, 8.2275], 8);
+  L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', {
+    maxZoom: 19,
+    attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a>-Mitwirkende'
+  }).addTo(map);
+
+  var marker = null, accCircle = null, trail = null, trailPts = [];
+  var seenIds = {};
+  var lastFix = null;
+  var es = null;
+  var topic = '';
+  var follow = true;
+  var lastPan = 0;
+  var watchId = null;
+
+  function $(id) { return document.getElementById(id); }
+  function num(v) {
+    if (typeof v === 'number' && isFinite(v)) { return v; }
+    if (typeof v === 'string' && v.trim() !== '' && isFinite(+v)) { return +v; }
+    return null;
+  }
+  function status(text, cls) {
+    $('conn').textContent = text;
+    $('dot').className = cls || '';
+  }
+  function dist(a, b) {
+    var R = 6371000, toRad = Math.PI / 180;
+    var dLat = (b[0] - a[0]) * toRad, dLon = (b[1] - a[1]) * toRad;
+    var s = Math.sin(dLat / 2) * Math.sin(dLat / 2) +
+      Math.cos(a[0] * toRad) * Math.cos(b[0] * toRad) *
+      Math.sin(dLon / 2) * Math.sin(dLon / 2);
+    return 2 * R * Math.asin(Math.min(1, Math.sqrt(s)));
+  }
+
+  function updateMap(f) {
+    var ll = [f.lat, f.lon];
+    var nowS = Date.now() / 1000;
+    if (!marker) {
+      marker = L.marker(ll).addTo(map);
+      if (f.acc && f.acc > 0) {
+        accCircle = L.circle(ll, { radius: f.acc, weight: 1,
+          color: '#1e88e5', fillOpacity: 0.12 }).addTo(map);
+      }
+      trail = L.polyline([ll], { color: '#1e88e5', weight: 3, opacity: 0.8 }).addTo(map);
+      trailPts = [ll];
+      map.setView(ll, Math.max(map.getZoom(), 15));
+      lastPan = nowS;
+    } else {
+      marker.setLatLng(ll);
+      if (f.acc && f.acc > 0) {
+        if (!accCircle) {
+          accCircle = L.circle(ll, { radius: f.acc, weight: 1,
+            color: '#1e88e5', fillOpacity: 0.12 }).addTo(map);
+        } else {
+          accCircle.setLatLng(ll);
+          accCircle.setRadius(f.acc);
+        }
+      }
+      var lastPt = trailPts[trailPts.length - 1];
+      if (dist(lastPt, ll) > 3) {
+        trailPts.push(ll);
+        if (trailPts.length > 1000) { trailPts.shift(); }
+        trail.setLatLngs(trailPts);
+      }
+      if (follow && nowS - lastPan > 0.5) {
+        lastPan = nowS;
+        map.panTo(ll, { animate: true, duration: 0.4 });
+      }
+    }
+  }
+
+  function updateInfo() {
+    if (!lastFix) { return; }
+    var f = lastFix;
+    var s = f.lat.toFixed(6) + ', ' + f.lon.toFixed(6);
+    if (f.acc !== null) { s += '  ±' + Math.round(f.acc) + ' m'; }
+    if (f.alt !== null) { s += '\nhöhe ' + Math.round(f.alt) + ' m'; }
+    if (f.sim) { s += '  [SIMULATION]'; }
+    $('info').textContent = s;
+    $('src').textContent = f.src || '–';
+  }
+
+  function handlePosition(p, srvTime) {
+    if (!p || typeof p !== 'object') { return; }
+    var lat = num(p.lat); if (lat === null) { lat = num(p.latitude); }
+    var lon = num(p.lon); if (lon === null) { lon = num(p.lng); }
+    if (lon === null) { lon = num(p.longitude); }
+    if (lat === null || lon === null) { return; }
+    if (lat < -90 || lat > 90 || lon < -180 || lon > 180) { return; }
+    var acc = num(p.acc); if (acc === null) { acc = num(p.accuracy); }
+    var alt = num(p.alt); if (alt === null) { alt = num(p.altitude); }
+    var ts = num(p.ts); if (ts === null) { ts = num(p.tst); }
+    if (ts === null) { ts = num(p.time); }
+    if (ts !== null && ts > 1e12) { ts = ts / 1000; }
+    if (ts === null) { ts = srvTime || (Date.now() / 1000); }
+    var src = p.src || (p.provider ? 'termux/' + p.provider : 'unbekannt');
+    lastFix = {
+      lat: lat, lon: lon, acc: acc, alt: alt, ts: ts,
+      recv: Date.now() / 1000, src: src, sim: !!p.sim
+    };
+    updateMap(lastFix);
+    updateInfo();
+  }
+
+  function connect(newTopic) {
+    if (es) { try { es.close(); } catch (e) {} es = null; }
+    topic = newTopic;
+    if (!topic) { status('kein Topic angegeben', ''); return; }
+    try { localStorage.setItem('tracker.topic', topic); } catch (e) {}
+    $('topic').value = topic;
+    try { history.replaceState(null, '', '?topic=' + encodeURIComponent(topic)); } catch (e) {}
+    status('verbinde mit ntfy …', 'wait');
+    es = new EventSource(NTFY + '/' + encodeURIComponent(topic) + '/sse?since=all');
+    es.onopen = function () { status('verbunden – warte auf Positionen', 'ok'); };
+    es.onerror = function () { status('Verbindung getrennt – neuer Versuch …', 'err'); };
+    es.onmessage = function (ev) {
+      var d;
+      try { d = JSON.parse(ev.data); } catch (e) { return; }
+      if (!d || d.event !== 'message' || !d.message) { return; }
+      if (d.id && seenIds[d.id]) { return; }
+      if (d.id) { seenIds[d.id] = 1; }
+      var p;
+      try { p = JSON.parse(d.message); } catch (e) { return; }
+      handlePosition(p, d.time);
+    };
+  }
+
+  $('connect').onclick = function () {
+    var t = $('topic').value.trim();
+    if (t) { connect(t); }
+  };
+  $('topic').addEventListener('keydown', function (e) {
+    if (e.key === 'Enter') { $('connect').click(); }
+  });
+  $('follow').onchange = function () { follow = this.checked; };
+
+  $('share').onclick = function () {
+    if (watchId !== null) {
+      navigator.geolocation.clearWatch(watchId);
+      watchId = null;
+      $('share').textContent = 'Standort dieses Geräts senden';
+      $('sharemsg').textContent = 'Sender gestoppt.';
+      return;
+    }
+    if (!topic) { $('sharemsg').textContent = 'Zuerst Topic eingeben und verbinden.'; return; }
+    if (!navigator.geolocation) { $('sharemsg').textContent = 'Keine Geolocation-Unterstützung im Browser.'; return; }
+    if (!window.isSecureContext) {
+      $('sharemsg').textContent = 'Browser-Geolocation braucht HTTPS (oder localhost).';
+      return;
+    }
+    var lastSent = 0;
+    $('share').textContent = 'Senden stoppen';
+    $('sharemsg').textContent = 'Standort wird angefragt – bitte erlauben …';
+    watchId = navigator.geolocation.watchPosition(function (pos) {
+      var c = pos.coords;
+      var now = Date.now() / 1000;
+      if (now - lastSent < 4) { return; }
+      lastSent = now;
+      var payload = {
+        lat: c.latitude, lon: c.longitude, acc: c.accuracy,
+        ts: Math.floor(now), src: 'browser'
+      };
+      if (c.altitude !== null && isFinite(c.altitude)) { payload.alt = c.altitude; }
+      fetch(NTFY + '/' + encodeURIComponent(topic), {
+        method: 'POST', body: JSON.stringify(payload)
+      }).then(function (r) {
+        if (r.ok) {
+          $('sharemsg').textContent = 'gesendet: ' + c.latitude.toFixed(5) + ', ' +
+            c.longitude.toFixed(5) + '  (±' + Math.round(c.accuracy) + ' m)';
+        } else {
+          $('sharemsg').textContent = 'Senden fehlgeschlagen: HTTP ' + r.status;
+        }
+      }).catch(function (e) {
+        $('sharemsg').textContent = 'Senden fehlgeschlagen: ' + e;
+      });
+    }, function (err) {
+      $('sharemsg').textContent = 'Standortfehler: ' + err.message;
+      if (watchId !== null) {
+        navigator.geolocation.clearWatch(watchId);
+        watchId = null;
+        $('share').textContent = 'Standort dieses Geräts senden';
+      }
+    }, { enableHighAccuracy: true, maximumAge: 2000, timeout: 20000 });
+  };
+
+  setInterval(function () {
+    if (!lastFix) { return; }
+    var age = Date.now() / 1000 - lastFix.recv;
+    var t = age < 2 ? 'jetzt' : 'vor ' + Math.round(age) + ' s';
+    if (age > 120) { t += ' (veraltet)'; }
+    $('age').textContent = 'empfangen: ' + t;
+    if (marker) { marker.setOpacity(age > 300 ? 0.5 : 1); }
+  }, 1000);
+
+  var initTopic = params.get('topic');
+  if (!initTopic) {
+    try { initTopic = localStorage.getItem('tracker.topic'); } catch (e) {}
+  }
+  if (initTopic) { connect(initTopic); }
+})();
+</script>
+</body>
+</html>
